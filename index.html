@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cancer Risk Research | VHT Prototype</title>
+<style>
+:root{font:16px system-ui,sans-serif;color:#172f31;background:#eef3ef}*{box-sizing:border-box}body{margin:0}
+header{background:#123d38;color:white;padding:3.3rem max(6vw,1.2rem) 2.7rem}header p{color:#d2e7da}h1{font-size:clamp(2rem,5vw,3.5rem);margin:.3rem 0}main{max-width:1150px;margin:auto;padding:2rem 1.2rem}section{background:white;border:1px solid #d4e0d8;border-radius:16px;padding:1.5rem;margin-bottom:1rem}
+.controls,.metrics{display:flex;gap:1.2rem;flex-wrap:wrap;align-items:end}label{display:grid;gap:.5rem;font-weight:650;flex:1;min-width:180px}select{padding:.6rem;border:1px solid #8ca89c;border-radius:7px;background:white;font:inherit;color:inherit}h2{margin-top:0;font-size:1.25rem}p{line-height:1.65}canvas{width:100%;height:300px;display:block}output{display:block;font-size:1.8rem;font-weight:750;color:#145844}.metrics>div{flex:1;min-width:150px}.muted{color:#455f57}.legend{display:flex;gap:1rem;flex-wrap:wrap}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:.65rem;border-bottom:1px solid #dce5df}summary{cursor:pointer;margin:1rem 0}
+</style>
+<header><p>HORIZON-HLTH-2027-03-TOOL-04 · Research Prototype</p><h1>Cancer Risk Trajectory Explorer</h1><p>Explore how risk estimates change across synthetic visits and compare projections under different trends.</p></header>
+<main>
+<section><h2>Patient and Visit</h2><div class="controls">
+<label>Synthetic Patient<select id="patient"></select></label><label>Latest Visit<select id="visit"></select></label>
+<label>Comparison Scenario<select id="scenario"><option value="0">Hold Latest Values</option><option value=".5">Half the Recent Rate of Change</option><option value="1.5">1.5× the Recent Rate of Change</option></select></label>
+</div></section>
+<section><h2>Risk Trajectory</h2><div class="metrics"><div>Latest Visit<output id="current"></output></div><div>24 Months Ahead · Recent Trend<output id="base"></output></div><div>24 Months Ahead · Comparison Scenario<output id="alternative"></output></div></div>
+<canvas id="chart" aria-label="Risk trajectories for observed visits and projected scenarios. Values are available in the table below." role="img"></canvas>
+<div class="legend"><span>● Observed Inputs</span><span style="color:#176e53">● Continue Recent Trend</span><span style="color:#955019">● Comparison Scenario</span></div>
+<details><summary>Trajectory Data</summary><table><thead><tr><th>Month</th><th>Observed Inputs</th><th>Recent Trend</th><th>Comparison</th></tr></thead><tbody id="values"></tbody></table></details>
+<p class="muted">Each point shows the synthetic classifier score at that time. The 24-month projection does not estimate cumulative cancer incidence.</p></section>
+<section><h2>Synthetic Data Evaluation</h2><p id="validation"></p><p class="muted">The model uses synthetic data. Scenario projections depend on their assumptions and are for research demonstration only.</p></section>
+</main><script type="module">
+// Deterministic synthetic cohort. Units and coefficients are illustrative.
+const FEATURES = ['gut', 'systemic', 'metabolic'];
+const sigmoid = x => 1 / (1 + Math.exp(-x));
+
+function cohort(size, seed) {
+  let state = seed;
+  const random = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 4294967296;
+  return Array.from({length: size}, (_, id) => {
+    const baseline = random();
+    const visits = [0, 6, 12, 18].map((month, index) => ({
+      month,
+      gut: .55 * baseline + .25 * random() + index * .045,
+      systemic: .45 * baseline + .4 * random() + index * .035,
+      metabolic: .35 * baseline + .55 * random()
+    }));
+    const last = visits.at(-1);
+    const outcome = +(random() < sigmoid(-4 + 2 * last.gut + 2 * last.systemic + last.metabolic));
+    return {id: id + 1, visits, outcome};
+  });
+}
+
+function vector(visits) {
+  const latest = visits.at(-1);
+  const previous = visits.at(-2) ?? latest;
+  return [1, ...FEATURES.map(key => latest[key]), ...FEATURES.map(key => latest[key] - previous[key])];
+}
+
+function train(rows) {
+  const examples = rows.map(row => [vector(row.visits), row.outcome]);
+  const weights = Array(7).fill(0);
+  for (let epoch = 0; epoch < 600; epoch++) {
+    const gradient = weights.map(() => 0);
+    for (const [inputs, outcome] of examples) {
+      const error = sigmoid(inputs.reduce((sum, x, i) => sum + x * weights[i], 0)) - outcome;
+      inputs.forEach((x, i) => gradient[i] += x * error);
+    }
+    gradient.forEach((value, i) => {
+      weights[i] -= .4 * (value / examples.length + (i === 0 ? 0 : .002 * weights[i]));
+    });
+  }
+  weights.trainingEventRate = rows.reduce((sum, row) => sum + row.outcome, 0) / rows.length;
+  return weights;
+}
+
+function risk(weights, visits) {
+  return sigmoid(vector(visits).reduce((sum, x, i) => sum + x * weights[i], 0));
+}
+
+function forecast(weights, visits, trendScale, months = 24) {
+  const last = visits.at(-1);
+  const prior = visits.at(-2) ?? last;
+  const points = [{month: last.month, probability: risk(weights, visits)}];
+  let current = last;
+  for (let step = 6; step <= months; step += 6) {
+    const next = {month: last.month + step};
+    for (const key of FEATURES) {
+      next[key] = Math.max(0, Math.min(1, current[key] + trendScale * (last[key] - prior[key])));
+    }
+    points.push({month: next.month, probability: risk(weights, [current, next])});
+    current = next;
+  }
+  return points;
+}
+
+function evaluate(weights, rows) {
+  const predictions = rows.map(row => ({score: risk(weights, row.visits), outcome: row.outcome}));
+  const baseline = weights.trainingEventRate;
+  const brier = predictions.reduce((sum, row) => sum + (row.score - row.outcome) ** 2, 0) / rows.length;
+  const reference = rows.reduce((sum, row) => sum + (baseline - row.outcome) ** 2, 0) / rows.length;
+  const positives = predictions.filter(row => row.outcome);
+  const negatives = predictions.filter(row => !row.outcome);
+  const pairs = positives.length * negatives.length;
+  const wins = positives.reduce((sum, positive) => sum + negatives.reduce((count, negative) =>
+    count + (positive.score > negative.score ? 1 : positive.score === negative.score ? .5 : 0), 0), 0);
+  return {brier, reference, auc: pairs ? wins / pairs : NaN};
+}
+
+const trainSet = cohort(900, 17);
+const testSet = cohort(350, 91);
+const weights = train(trainSet);
+const records = testSet.slice(0, 12);
+const byId = id => document.getElementById(id);
+const patient = byId('patient');
+const visit = byId('visit');
+const scenario = byId('scenario');
+const percent = value => (value * 100).toFixed(1) + '%';
+records.forEach((_, i) => patient.add(new Option('VHT-' + String(i + 1).padStart(3, '0'), i)));
+records[0].visits.forEach(({month}, index) => visit.add(new Option('Month ' + month, index)));
+visit.value = '3';
+const metrics = evaluate(weights, testSet);
+byId('validation').textContent = 'Training: 900 synthetic patients · Evaluation: 350 synthetic patients · AUROC ' + metrics.auc.toFixed(3) +
+  ' · Brier ' + metrics.brier.toFixed(3) + ' · Training-prevalence baseline Brier ' + metrics.reference.toFixed(3);
+
+function draw(series) {
+  const canvas = byId('chart');
+  const rect = canvas.getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = rect.width * ratio;
+  canvas.height = rect.height * ratio;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(ratio, ratio);
+  const width = rect.width, height = rect.height;
+  const x = month => 44 + month / 42 * (width - 63);
+  const y = value => height - 32 - value * (height - 58);
+  ctx.font = '12px system-ui';
+  for (const percent of [0, 25, 50, 75, 100]) {
+    const row = y(percent / 100);
+    ctx.strokeStyle = '#dce5df';
+    ctx.beginPath(); ctx.moveTo(x(0), row); ctx.lineTo(x(42), row); ctx.stroke();
+    ctx.fillStyle = '#425b52'; ctx.fillText(percent + '%', 2, row + 4);
+  }
+  for (let month = 0; month <= 42; month += 6) ctx.fillText(String(month), x(month) - 10, height - 10);
+  for (const [points, color, dash] of series) {
+    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2.5; ctx.setLineDash(dash);
+    ctx.beginPath();
+    points.forEach((point, i) => {
+      if (i === 0) ctx.moveTo(x(point.month), y(point.probability));
+      else ctx.lineTo(x(point.month), y(point.probability));
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (const point of points) {
+      ctx.beginPath(); ctx.arc(x(point.month), y(point.probability), 3.5, 0, 2 * Math.PI); ctx.fill();
+    }
+  }
+}
+
+function render() {
+  const visits = records[Number(patient.value)].visits.slice(0, Number(visit.value) + 1);
+  const observed = visits.map(({month}, index) => ({month, probability: risk(weights, visits.slice(0, index + 1))}));
+  const base = forecast(weights, visits, 1);
+  const alternative = forecast(weights, visits, Number(scenario.value));
+  byId('current').textContent = percent(observed.at(-1).probability);
+  byId('base').textContent = percent(base.at(-1).probability);
+  byId('alternative').textContent = percent(alternative.at(-1).probability);
+  draw([[base, '#176e53', []], [alternative, '#955019', [5, 5]], [observed, '#172f31', []]]);
+  const months = [...new Set([...observed, ...base].map(point => point.month))];
+  const table = byId('values');
+  table.replaceChildren();
+  for (const month of months) {
+    const row = table.insertRow();
+    row.insertCell().textContent = month;
+    for (const points of [observed, base, alternative]) {
+      const point = points.find(item => item.month === month);
+      row.insertCell().textContent = point ? percent(point.probability) : '—';
+    }
+  }
+}
+[patient, visit, scenario].forEach(control => control.addEventListener('change', render));
+window.addEventListener('resize', render);
+render();
+
+</script></html>
